@@ -70,7 +70,7 @@ PyQt6を使用したデスクトップ動画管理アプリケーションです
 
 - Python 3.10以上
 - PyQt6
-- PyQt6-Multimedia (内蔵プレイヤー用)
+  - 内蔵プレイヤー用の QtMultimedia は PyQt6 本体に含まれています
 - OpenCV (opencv-python)
 
 ## インストール
