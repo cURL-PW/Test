@@ -240,6 +240,7 @@ video_manager/
     ├── __init__.py       # ウィジェットパッケージ
     ├── video_item.py     # 動画表示ウィジェット
     ├── tag_widget.py     # タグ管理ウィジェット
+    ├── flow_layout.py    # タグを折り返して並べるレイアウト
     ├── video_player.py   # 内蔵ビデオプレイヤー
     ├── statistics_dialog.py  # 統計ダッシュボード
     ├── auto_tag_dialog.py    # 画像タグ付けのワーカーと設定画面

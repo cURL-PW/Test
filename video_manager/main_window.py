@@ -341,7 +341,7 @@ class MainWindow(QMainWindow):
         self.detail_panel.setObjectName("detailPanel")
         self.detail_panel.setFrameShape(QFrame.Shape.NoFrame)
         self.detail_panel.setMinimumHeight(130)
-        self.detail_panel.setMaximumHeight(170)
+        self.detail_panel.setMaximumHeight(280)
 
         detail_layout = QVBoxLayout(self.detail_panel)
         detail_layout.setContentsMargins(12, 8, 12, 8)

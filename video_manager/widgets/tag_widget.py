@@ -8,6 +8,65 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, pyqtSignal
 
 from .. import theme
+from .flow_layout import FlowLayout
+
+
+class TagFlowArea(QScrollArea):
+    """Scrollable area that wraps tag chips onto multiple lines.
+
+    With `fit_content` it grows with its content up to `max_height` and then
+    scrolls; otherwise it simply fills the space its layout gives it.
+    """
+
+    def __init__(self, max_height: int = 110, min_height: int = 0,
+                 spacing: int = 6, fit_content: bool = True, parent=None):
+        super().__init__(parent)
+        self.max_height = max_height
+        self.min_height = min_height
+        self.fit_content = fit_content
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        if fit_content:
+            self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self.container = QWidget()
+        self.container.setObjectName("flowContainer")
+        self.flow = FlowLayout(self.container, spacing=spacing)
+        self.flow.setContentsMargins(0, 2, 0, 2)
+        self.setWidget(self.container)
+
+    def clear(self):
+        self.flow.clear()
+        self.fit_height()
+
+    def add_widget(self, widget: QWidget):
+        self.flow.addWidget(widget)
+        self.fit_height()
+
+    def widgets(self) -> list[QWidget]:
+        return [self.flow.itemAt(i).widget() for i in range(self.flow.count())]
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.fit_height()
+
+    def fit_height(self):
+        """Resize to the wrapped content, between min_height and max_height."""
+        if not self.fit_content:
+            return
+        width = max(1, self.viewport().width())
+        content = self.flow.heightForWidth(width) if self.flow.count() else 0
+        limit = self.max_height
+        if content > limit and self.flow.count():
+            # Show whole rows only, so it is clear the rest scrolls
+            row = self.flow.itemAt(0).sizeHint().height() + self.flow.spacing()
+            m = self.flow.contentsMargins()
+            rows = max(1, (limit - m.top() - m.bottom() + self.flow.spacing()) // row)
+            limit = rows * row - self.flow.spacing() + m.top() + m.bottom()
+        height = max(self.min_height, min(content, limit))
+        if height != self.height():
+            self.setFixedHeight(height)
 
 
 class TagLabel(QWidget):
@@ -32,8 +91,9 @@ class TagLabel(QWidget):
         layout.addWidget(self.label)
 
         if removable:
-            remove_btn = QPushButton("x")
+            remove_btn = QPushButton("×")
             remove_btn.setFixedSize(18, 18)
+            remove_btn.setToolTip("Remove tag")
             remove_btn.clicked.connect(lambda: self.removed.emit(self.tag_id))
             remove_btn.setStyleSheet("""
                 QPushButton {
@@ -41,7 +101,11 @@ class TagLabel(QWidget):
                     background: rgba(255,255,255,0.2);
                     color: white;
                     font-weight: bold;
+                    font-size: 13px;
                     border-radius: 9px;
+                    padding: 0px;
+                    min-width: 0px;
+                    min-height: 0px;
                 }
                 QPushButton:hover {
                     background: rgba(255,255,255,0.4);
@@ -49,6 +113,10 @@ class TagLabel(QWidget):
             """)
             layout.addWidget(remove_btn)
 
+        # Needed for the stylesheet background/border to paint on a QWidget
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.setToolTip(name)
         self._update_style()
 
     def _update_style(self):
@@ -121,45 +189,37 @@ class TagFilterWidget(QWidget):
 
         layout.addLayout(header)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMinimumHeight(60)
-        scroll.setMaximumHeight(220)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Find tag...")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self._apply_search)
+        layout.addWidget(self.search_edit)
 
-        self.tags_container = QWidget()
-        self.tags_layout = QGridLayout(self.tags_container)
-        self.tags_layout.setSpacing(6)
-        self.tags_layout.setContentsMargins(0, 5, 0, 5)
-
-        scroll.setWidget(self.tags_container)
-        layout.addWidget(scroll)
+        self.tags_area = TagFlowArea(max_height=220, min_height=36)
+        layout.addWidget(self.tags_area)
 
     def set_tags(self, tags: list):
         """Set available tags."""
-        for i in reversed(range(self.tags_layout.count())):
-            widget = self.tags_layout.itemAt(i).widget()
-            if widget:
-                widget.deleteLater()
-
+        self.tags_area.clear()
         self.tags.clear()
-        col = 0
-        row = 0
-        max_cols = 3
 
         for tag in tags:
             self.tags[tag.id] = tag.name
             is_selected = tag.id in self.selected_tags
             tag_label = TagLabel(tag.id, tag.name, selected=is_selected)
             tag_label.clicked.connect(self._toggle_tag)
-            tag_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            self.tags_layout.addWidget(tag_label, row, col)
+            self.tags_area.add_widget(tag_label)
+        self._apply_search(self.search_edit.text())
 
-            col += 1
-            if col >= max_cols:
-                col = 0
-                row += 1
+    def _apply_search(self, text: str):
+        """Show only tags containing the search text (selected ones always shown)."""
+        needle = text.strip().lower()
+        for widget in self.tags_area.widgets():
+            if isinstance(widget, TagLabel):
+                widget.setVisible(not needle or needle in widget.tag_name.lower()
+                                  or widget.tag_id in self.selected_tags)
+        self.tags_area.flow.invalidate()
+        self.tags_area.fit_height()
 
     def _toggle_tag(self, tag_id: int):
         """Toggle a tag selection."""
@@ -173,8 +233,7 @@ class TagFilterWidget(QWidget):
 
     def _update_selection_style(self):
         """Update visual style for selected tags."""
-        for i in range(self.tags_layout.count()):
-            widget = self.tags_layout.itemAt(i).widget()
+        for widget in self.tags_area.widgets():
             if isinstance(widget, TagLabel):
                 widget.set_selected(widget.tag_id in self.selected_tags)
 
@@ -203,18 +262,9 @@ class TagSelectorDialog(QDialog):
         info_label.setStyleSheet("color: #888; font-size: 12px;")
         layout.addWidget(info_label)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-
-        self.tags_container = QWidget()
-        self.tags_layout = QGridLayout(self.tags_container)
-        self.tags_layout.setSpacing(8)
-        self.tags_layout.setContentsMargins(5, 5, 5, 5)
-        self.tags_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-
-        scroll.setWidget(self.tags_container)
-        layout.addWidget(scroll)
+        self.tags_area = TagFlowArea(spacing=8, fit_content=False)
+        self.tags_area.setMinimumHeight(150)
+        layout.addWidget(self.tags_area, 1)
 
         button_layout = QHBoxLayout()
         button_layout.addStretch()
@@ -234,10 +284,7 @@ class TagSelectorDialog(QDialog):
 
     def _load_tags(self):
         """Load available tags (excluding already assigned ones)."""
-        for i in reversed(range(self.tags_layout.count())):
-            widget = self.tags_layout.itemAt(i).widget()
-            if widget:
-                widget.deleteLater()
+        self.tags_area.clear()
 
         tags = self.db.get_tags()
         available_tags = [t for t in tags if t.id not in self.current_tag_ids]
@@ -246,24 +293,14 @@ class TagSelectorDialog(QDialog):
             no_tags_label = QLabel("No more tags available.\nCreate new tags in Tag Manager.")
             no_tags_label.setStyleSheet("color: #888; padding: 20px;")
             no_tags_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.tags_layout.addWidget(no_tags_label, 0, 0)
+            self.tags_area.add_widget(no_tags_label)
             return
-
-        col = 0
-        row = 0
-        max_cols = 3
 
         for tag in available_tags:
             is_selected = tag.id in self.selected_tag_ids
             tag_label = TagLabel(tag.id, tag.name, selected=is_selected)
             tag_label.clicked.connect(self._toggle_tag)
-            tag_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            self.tags_layout.addWidget(tag_label, row, col)
-
-            col += 1
-            if col >= max_cols:
-                col = 0
-                row += 1
+            self.tags_area.add_widget(tag_label)
 
     def _toggle_tag(self, tag_id: int):
         """Toggle tag selection."""
@@ -272,8 +309,7 @@ class TagSelectorDialog(QDialog):
         else:
             self.selected_tag_ids.add(tag_id)
 
-        for i in range(self.tags_layout.count()):
-            widget = self.tags_layout.itemAt(i).widget()
+        for widget in self.tags_area.widgets():
             if isinstance(widget, TagLabel):
                 widget.set_selected(widget.tag_id in self.selected_tag_ids)
 
@@ -297,7 +333,8 @@ class TagWidget(QWidget):
         layout.setSpacing(8)
 
         header = QHBoxLayout()
-        header.addWidget(QLabel("Tags:"))
+        self.count_label = QLabel("Tags:")
+        header.addWidget(self.count_label)
         header.addStretch()
 
         self.add_btn = QPushButton("+ Add Tags")
@@ -307,13 +344,8 @@ class TagWidget(QWidget):
 
         layout.addLayout(header)
 
-        self.tags_container = QWidget()
-        self.tags_container.setObjectName("flowContainer")
-        self.tags_flow = QHBoxLayout(self.tags_container)
-        self.tags_flow.setContentsMargins(0, 0, 0, 0)
-        self.tags_flow.setSpacing(6)
-        self.tags_flow.addStretch()
-        layout.addWidget(self.tags_container)
+        self.tags_area = TagFlowArea(max_height=110)
+        layout.addWidget(self.tags_area)
 
     def set_database(self, db):
         """Set database reference."""
@@ -326,17 +358,17 @@ class TagWidget(QWidget):
 
     def _load_tags(self):
         """Load and display tags for current video."""
-        for i in reversed(range(self.tags_flow.count() - 1)):
-            widget = self.tags_flow.itemAt(i).widget()
-            if widget:
-                widget.deleteLater()
+        self.tags_area.clear()
+        self.count_label.setText("Tags:")
 
         if self.video_id and self.db:
             tags = self.db.get_video_tags(self.video_id)
+            if tags:
+                self.count_label.setText(f"Tags ({len(tags)}):")
             for tag in tags:
                 tag_label = TagLabel(tag.id, tag.name, removable=True)
                 tag_label.removed.connect(self._remove_tag)
-                self.tags_flow.insertWidget(self.tags_flow.count() - 1, tag_label)
+                self.tags_area.add_widget(tag_label)
 
     def _show_tag_selector(self):
         """Show tag selector dialog."""
