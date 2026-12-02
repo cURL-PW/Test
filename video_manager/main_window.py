@@ -34,6 +34,7 @@ from .widgets.dialogs import (
     PlaylistDialog, DuplicateFinderDialog, ExportImportDialog,
     MissingFilesDialog
 )
+from .widgets.auto_tag_dialog import AutoTagWorker, AutoTagSettingsDialog
 
 
 class FolderAddDialog(QDialog):
@@ -129,6 +130,8 @@ class MainWindow(QMainWindow):
         self.current_folder_id = None
         self.selected_video_id = None
         self.scan_worker = None
+        self.auto_tag_worker = None
+        self.current_videos: list[Video] = []
 
         self.current_sort_by = "filename"
         self.current_sort_order = "asc"
@@ -485,9 +488,24 @@ class MainWindow(QMainWindow):
         tag_manager_action.triggered.connect(self._open_tag_manager)
         tools_menu.addAction(tag_manager_action)
 
-        auto_tag_action = QAction("Auto-Tag Selected Video", self)
+        tools_menu.addSeparator()
+
+        auto_tag_action = QAction("Auto-Tag Selected Video from Filename", self)
         auto_tag_action.triggered.connect(self._auto_tag_selected)
         tools_menu.addAction(auto_tag_action)
+
+        image_tag_action = QAction("Image-Tag Selected Video (WD14)", self)
+        image_tag_action.setShortcut(QKeySequence("Ctrl+T"))
+        image_tag_action.triggered.connect(self._image_tag_selected)
+        tools_menu.addAction(image_tag_action)
+
+        image_tag_all_action = QAction("Image-Tag All Videos in View (WD14)", self)
+        image_tag_all_action.triggered.connect(self._image_tag_current_view)
+        tools_menu.addAction(image_tag_all_action)
+
+        image_tag_settings_action = QAction("Image Tagger Settings...", self)
+        image_tag_settings_action.triggered.connect(self._open_image_tag_settings)
+        tools_menu.addAction(image_tag_settings_action)
 
     def _setup_statusbar(self):
         """Setup the status bar."""
@@ -781,6 +799,7 @@ class MainWindow(QMainWindow):
                 favorites_only=self.show_favorites_only
             )
 
+        self.current_videos = videos
         self.grid_view.set_videos(videos)
         self.list_view.set_videos(videos)
         self.statusbar.showMessage(f"{len(videos)} videos")
@@ -1174,8 +1193,125 @@ class MainWindow(QMainWindow):
                 self._on_video_selected(self.selected_video_id)
                 self.statusbar.showMessage("Auto-tagging applied")
 
+    # Image-based auto-tagging (WD14)
+    def _open_image_tag_settings(self):
+        """Open settings for the image tagger."""
+        AutoTagSettingsDialog(self.db, self).exec()
+
+    def _image_tag_selected(self):
+        """Tag the selected video from sampled frames."""
+        if not self.selected_video_id:
+            self.statusbar.showMessage("Select a video first")
+            return
+        video = self.db.get_video(self.selected_video_id)
+        if video:
+            self._start_image_tagging([(video.id, video.path)])
+
+    def _image_tag_current_view(self):
+        """Tag every video in the current list from sampled frames."""
+        videos = [(v.id, v.path) for v in self.current_videos]
+        if not videos:
+            self.statusbar.showMessage("No videos in the current view")
+            return
+        reply = QMessageBox.question(
+            self, "Image Tagging",
+            f"Tag {len(videos)} videos with the image tagger?\n"
+            "This can take a while for many videos."
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._start_image_tagging(videos)
+
+    def _start_image_tagging(self, videos: list[tuple[int, str]]):
+        if self.auto_tag_worker and self.auto_tag_worker.isRunning():
+            self.statusbar.showMessage("Image tagging is already running")
+            return
+
+        settings = self.db.get_auto_tag_settings()
+        self._image_tag_results: dict[int, list[str]] = {}
+        self._image_tag_failures: dict[int, str] = {}
+        self._image_tag_error = None
+        self._image_tag_names = {vid: os.path.basename(path) for vid, path in videos}
+
+        self.auto_tag_progress = QProgressDialog(
+            "Preparing image tagger...", "Cancel", 0, len(videos), self
+        )
+        self.auto_tag_progress.setWindowTitle("Image Tagging")
+        self.auto_tag_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self.auto_tag_progress.setMinimumDuration(0)
+        self.auto_tag_progress.setMinimumWidth(380)
+        self.auto_tag_progress.show()
+
+        worker = AutoTagWorker(videos, settings)
+        worker.status.connect(self.auto_tag_progress.setLabelText)
+        worker.progress.connect(self._on_image_tag_progress)
+        worker.video_tagged.connect(self._on_image_tagged)
+        worker.video_failed.connect(
+            lambda vid, msg: self._image_tag_failures.__setitem__(vid, msg))
+        worker.failed.connect(self._on_image_tag_error)
+        worker.finished.connect(self._on_image_tag_finished)
+        self.auto_tag_progress.canceled.connect(worker.requestInterruption)
+        self.auto_tag_worker = worker
+        worker.start()
+
+    def _on_image_tag_progress(self, current: int, total: int):
+        self.auto_tag_progress.setMaximum(total)
+        self.auto_tag_progress.setValue(current)
+
+    def _on_image_tagged(self, video_id: int, results: list):
+        names = [r.name for r in results]
+        self.db.add_video_tags_by_name(video_id, names)
+        self._image_tag_results[video_id] = names
+
+    def _on_image_tag_error(self, message: str):
+        self._image_tag_error = message
+
+    def _on_image_tag_finished(self):
+        self.auto_tag_progress.close()
+        self._refresh_tags()
+        if self.selected_video_id:
+            self._on_video_selected(self.selected_video_id)
+
+        if self._image_tag_error:
+            QMessageBox.warning(
+                self, "Image Tagging",
+                f"Could not run the image tagger:\n{self._image_tag_error}"
+            )
+            return
+
+        tagged = len(self._image_tag_results)
+        failed = len(self._image_tag_failures)
+        self.statusbar.showMessage(
+            f"Image tagging done: {tagged} tagged, {failed} failed"
+        )
+        if len(self._image_tag_names) == 1:
+            vid = next(iter(self._image_tag_names))
+            name = self._image_tag_names[vid]
+            if vid in self._image_tag_results:
+                tags = self._image_tag_results[vid]
+                QMessageBox.information(
+                    self, "Image Tagging",
+                    f"{name}\n\nAdded {len(tags)} tags:\n" + ", ".join(tags)
+                )
+            elif vid in self._image_tag_failures:
+                QMessageBox.warning(
+                    self, "Image Tagging",
+                    f"{name}\n\n{self._image_tag_failures[vid]}"
+                )
+        elif failed:
+            details = "\n".join(
+                f"{self._image_tag_names.get(vid, vid)}: {msg}"
+                for vid, msg in list(self._image_tag_failures.items())[:20]
+            )
+            QMessageBox.warning(
+                self, "Image Tagging",
+                f"{tagged} videos tagged, {failed} failed:\n\n{details}"
+            )
+
     def closeEvent(self, event):
         """Handle window close."""
+        if self.auto_tag_worker and self.auto_tag_worker.isRunning():
+            self.auto_tag_worker.requestInterruption()
+            self.auto_tag_worker.wait(5000)
         self._save_window_state()
         self.db.close()
         super().closeEvent(event)
