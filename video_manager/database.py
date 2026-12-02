@@ -902,6 +902,46 @@ class Database:
         if settings.splitter_sizes:
             self.set_setting("splitter_sizes", settings.splitter_sizes)
 
+    def get_auto_tag_settings(self) -> "AutoTagSettings":
+        """Get settings for image-based auto-tagging."""
+        from .auto_tagger import AutoTagSettings, MODELS, DEVICES
+        d = AutoTagSettings()
+        model = self.get_setting("autotag_model", d.model)
+        device = self.get_setting("autotag_device", d.device)
+        return AutoTagSettings(
+            model=model if model in MODELS else d.model,
+            device=device if device in DEVICES else d.device,
+            frame_count=int(self.get_setting("autotag_frame_count", str(d.frame_count))),
+            interval_minutes=float(self.get_setting(
+                "autotag_interval_minutes", str(d.interval_minutes))),
+            max_frames=int(self.get_setting("autotag_max_frames", str(d.max_frames))),
+            general_threshold=float(self.get_setting(
+                "autotag_general_threshold", str(d.general_threshold))),
+            character_threshold=float(self.get_setting(
+                "autotag_character_threshold", str(d.character_threshold))),
+            min_frame_ratio=float(self.get_setting(
+                "autotag_min_frame_ratio", str(d.min_frame_ratio))),
+            include_characters=self.get_setting(
+                "autotag_include_characters", "1" if d.include_characters else "0") == "1",
+            include_rating=self.get_setting(
+                "autotag_include_rating", "1" if d.include_rating else "0") == "1",
+        )
+
+    def save_auto_tag_settings(self, settings: "AutoTagSettings"):
+        """Save settings for image-based auto-tagging."""
+        self.set_setting("autotag_model", settings.model)
+        self.set_setting("autotag_device", settings.device)
+        self.set_setting("autotag_frame_count", str(settings.frame_count))
+        self.set_setting("autotag_interval_minutes", str(settings.interval_minutes))
+        self.set_setting("autotag_max_frames", str(settings.max_frames))
+        self.set_setting("autotag_general_threshold", str(settings.general_threshold))
+        self.set_setting("autotag_character_threshold", str(settings.character_threshold))
+        self.set_setting("autotag_min_frame_ratio", str(settings.min_frame_ratio))
+        self.set_setting("autotag_include_characters",
+                         "1" if settings.include_characters else "0")
+        self.set_setting("autotag_include_rating",
+                         "1" if settings.include_rating else "0")
+
     # Recently added videos
     def get_recently_added(self, days: int = 7, limit: int = 50) -> list[Video]:
         """Get recently added videos."""
@@ -998,6 +1038,22 @@ class Database:
         for word in words:
             if word in tag_names:
                 self.add_video_tag(video_id, tag_names[word].id)
+
+    def add_video_tags_by_name(self, video_id: int, names: list[str]) -> int:
+        """Attach tags to a video by name, creating missing tags. Returns new links."""
+        cursor = self.conn.cursor()
+        added = 0
+        for name in names:
+            cursor.execute("INSERT OR IGNORE INTO tags (name) VALUES (?)", (name,))
+            cursor.execute("SELECT id FROM tags WHERE name = ?", (name,))
+            tag_id = cursor.fetchone()["id"]
+            cursor.execute(
+                "INSERT OR IGNORE INTO video_tags (video_id, tag_id) VALUES (?, ?)",
+                (video_id, tag_id)
+            )
+            added += cursor.rowcount
+        self.conn.commit()
+        return added
 
     def close(self):
         """Close database connection."""
