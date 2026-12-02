@@ -1230,6 +1230,8 @@ class MainWindow(QMainWindow):
         self._image_tag_results: dict[int, list[str]] = {}
         self._image_tag_failures: dict[int, str] = {}
         self._image_tag_error = None
+        self._image_tag_device = ""
+        self._image_tag_fallback = ""
         self._image_tag_names = {vid: os.path.basename(path) for vid, path in videos}
 
         self.auto_tag_progress = QProgressDialog(
@@ -1243,6 +1245,7 @@ class MainWindow(QMainWindow):
 
         worker = AutoTagWorker(videos, settings)
         worker.status.connect(self.auto_tag_progress.setLabelText)
+        worker.device_ready.connect(self._on_image_tag_device)
         worker.progress.connect(self._on_image_tag_progress)
         worker.video_tagged.connect(self._on_image_tagged)
         worker.video_failed.connect(
@@ -1252,6 +1255,10 @@ class MainWindow(QMainWindow):
         self.auto_tag_progress.canceled.connect(worker.requestInterruption)
         self.auto_tag_worker = worker
         worker.start()
+
+    def _on_image_tag_device(self, device: str, fallback_reason: str):
+        self._image_tag_device = device
+        self._image_tag_fallback = fallback_reason
 
     def _on_image_tag_progress(self, current: int, total: int):
         self.auto_tag_progress.setMaximum(total)
@@ -1281,8 +1288,15 @@ class MainWindow(QMainWindow):
         tagged = len(self._image_tag_results)
         failed = len(self._image_tag_failures)
         self.statusbar.showMessage(
-            f"Image tagging done: {tagged} tagged, {failed} failed"
+            f"Image tagging done on {self._image_tag_device}: "
+            f"{tagged} tagged, {failed} failed"
         )
+        if self._image_tag_fallback:
+            QMessageBox.warning(
+                self, "Image Tagging",
+                "The GPU could not be used, so the tagger ran on the CPU.\n\n"
+                f"{self._image_tag_fallback}"
+            )
         if len(self._image_tag_names) == 1:
             vid = next(iter(self._image_tag_names))
             name = self._image_tag_names[vid]

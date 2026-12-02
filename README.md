@@ -73,7 +73,7 @@ PyQt6を使用したデスクトップ動画管理アプリケーションです
 - PyQt6
   - 内蔵プレイヤー用の QtMultimedia は PyQt6 本体に含まれています
 - OpenCV (opencv-python)
-- onnxruntime（画像タグ付け用）
+- onnxruntime（画像タグ付け用。Windows では DirectML 版の onnxruntime-directml）
 
 ## インストール
 
@@ -117,7 +117,7 @@ python run_video_manager.py
 
 ### 画像タグ付け（WD14 Tagger）
 
-動画の先頭と末尾 5% を除いた範囲から、設定した枚数のフレームを等間隔で切り出し、
+動画の先頭と末尾 5% を除いた範囲から、動画の長さに応じた枚数のフレームを等間隔で切り出し、
 [SmilingWolf の WD14 Tagger](https://huggingface.co/SmilingWolf) で推論してタグを付けます。
 
 - 初回実行時にモデル（`model.onnx` と `selected_tags.csv`）を Hugging Face から
@@ -126,12 +126,25 @@ python run_video_manager.py
   フレームに出てきたものだけを採用します。一瞬だけ映ったものによる誤検出を抑えられます。
 - タグ名は Danbooru 形式の `_` を空白に置き換えて登録します（例：`long_hair` → `long hair`）。
   まだ無いタグは自動で作成されます。
-- GPU 版の onnxruntime（`onnxruntime-gpu` や `onnxruntime-directml`）が入っていれば自動で使います。
+- 切り出す枚数は「5 分に 1 枚、ただし最低 10 枚・最大 60 枚」が既定です
+  （50 分までの動画は 10 枚、2 時間の動画は 24 枚）。
+- Windows では `requirements.txt` から DirectML 版の onnxruntime が入り、GPU で推論します。
+  GPU で動かせなかった場合は CPU で実行し、その旨を表示します。
+  以前に通常版の `onnxruntime` を入れていた場合は、先に削除してから入れ直してください
+  （両方入っていると DirectML が使えません）。
+
+  ```bash
+  pip uninstall -y onnxruntime
+  pip install -r video_manager/requirements.txt
+  ```
 
 | 設定項目 | 既定値 | 内容 |
 |----------|--------|------|
 | Tagger | wd-vit-tagger-v3 | 使用するモデル |
-| Frames per video | 10 | 1 本あたりに切り出すフレーム数 |
+| Device | Auto | 推論に使うデバイス（Auto / DirectML / CUDA / CPU） |
+| Interval | 5 min | 何分ごとに 1 枚切り出すか（0 にすると常に Min. frames の枚数） |
+| Min. frames per video | 10 | 1 本あたりの最低枚数 |
+| Max. frames per video | 60 | 1 本あたりの最大枚数 |
 | Min. share of frames | 0.20 | タグを採用するのに必要な、検出フレームの割合 |
 | General tags | 0.35 | 一般タグのしきい値 |
 | Character tags | 0.85 | キャラクタータグのしきい値 |

@@ -904,12 +904,17 @@ class Database:
 
     def get_auto_tag_settings(self) -> "AutoTagSettings":
         """Get settings for image-based auto-tagging."""
-        from .auto_tagger import AutoTagSettings, MODELS
+        from .auto_tagger import AutoTagSettings, MODELS, DEVICES
         d = AutoTagSettings()
         model = self.get_setting("autotag_model", d.model)
+        device = self.get_setting("autotag_device", d.device)
         return AutoTagSettings(
             model=model if model in MODELS else d.model,
+            device=device if device in DEVICES else d.device,
             frame_count=int(self.get_setting("autotag_frame_count", str(d.frame_count))),
+            interval_minutes=float(self.get_setting(
+                "autotag_interval_minutes", str(d.interval_minutes))),
+            max_frames=int(self.get_setting("autotag_max_frames", str(d.max_frames))),
             general_threshold=float(self.get_setting(
                 "autotag_general_threshold", str(d.general_threshold))),
             character_threshold=float(self.get_setting(
@@ -925,7 +930,10 @@ class Database:
     def save_auto_tag_settings(self, settings: "AutoTagSettings"):
         """Save settings for image-based auto-tagging."""
         self.set_setting("autotag_model", settings.model)
+        self.set_setting("autotag_device", settings.device)
         self.set_setting("autotag_frame_count", str(settings.frame_count))
+        self.set_setting("autotag_interval_minutes", str(settings.interval_minutes))
+        self.set_setting("autotag_max_frames", str(settings.max_frames))
         self.set_setting("autotag_general_threshold", str(settings.general_threshold))
         self.set_setting("autotag_character_threshold", str(settings.character_threshold))
         self.set_setting("autotag_min_frame_ratio", str(settings.min_frame_ratio))

@@ -7,8 +7,8 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from ..auto_tagger import (
-    AutoTagSettings, MODELS, WD14Tagger, download_model, get_model_dir,
-    is_model_downloaded
+    AutoTagSettings, MODELS, DEVICES, WD14Tagger, available_devices,
+    download_model, get_model_dir, is_model_downloaded
 )
 from ..database import Database
 
@@ -21,6 +21,7 @@ class AutoTagWorker(QThread):
     """
 
     status = pyqtSignal(str)
+    device_ready = pyqtSignal(str, str)      # device label, CPU fallback reason
     progress = pyqtSignal(int, int)          # current, total
     video_tagged = pyqtSignal(int, object)   # video_id, list[TagResult]
     video_failed = pyqtSignal(int, str)      # video_id, error message
@@ -50,7 +51,9 @@ class AutoTagWorker(QThread):
                                self.isInterruptionRequested)
 
             self.status.emit(f"Loading {self.settings.model}...")
-            tagger = WD14Tagger(get_model_dir(self.settings.model))
+            tagger = WD14Tagger(get_model_dir(self.settings.model),
+                                self.settings.device)
+            self.device_ready.emit(tagger.active_provider, tagger.fallback_reason)
         except InterruptedError:
             return
         except Exception as e:
@@ -62,7 +65,8 @@ class AutoTagWorker(QThread):
             if self.isInterruptionRequested():
                 return
             self.progress.emit(i, total)
-            self.status.emit(f"Tagging ({i + 1}/{total})...")
+            self.status.emit(
+                f"Tagging ({i + 1}/{total}) on {tagger.active_provider}...")
             try:
                 results = tagger.tag_video(path, self.settings)
                 if results:
@@ -97,15 +101,41 @@ class AutoTagSettingsDialog(QDialog):
         self.model_status = QLabel()
         self.model_status.setWordWrap(True)
         model_form.addRow("", self.model_status)
+        self.device_combo = QComboBox()
+        for key, label in DEVICES.items():
+            self.device_combo.addItem(label, key)
+        model_form.addRow("Device:", self.device_combo)
+        devices = available_devices()
+        self.device_status = QLabel(
+            "Available: " + ", ".join(devices) if devices
+            else "onnxruntime is not installed")
+        self.device_status.setWordWrap(True)
+        model_form.addRow("", self.device_status)
         layout.addWidget(model_group)
 
         sample_group = QGroupBox("Frame sampling")
         sample_form = QFormLayout(sample_group)
+        self.interval_spin = QDoubleSpinBox()
+        self.interval_spin.setRange(0.0, 60.0)
+        self.interval_spin.setSingleStep(1.0)
+        self.interval_spin.setDecimals(1)
+        self.interval_spin.setSuffix(" min")
+        self.interval_spin.setSpecialValueText("Off (fixed count)")
+        self.interval_spin.setToolTip(
+            "Take one frame every this many minutes of video")
+        sample_form.addRow("Interval:", self.interval_spin)
         self.frames_spin = QSpinBox()
-        self.frames_spin.setRange(1, 100)
+        self.frames_spin.setRange(1, 500)
         self.frames_spin.setToolTip(
-            "Number of frames taken at even intervals across the video")
-        sample_form.addRow("Frames per video:", self.frames_spin)
+            "Fewest frames taken from any video (used for short videos, "
+            "or for every video when the interval is off)")
+        sample_form.addRow("Min. frames per video:", self.frames_spin)
+        self.max_frames_spin = QSpinBox()
+        self.max_frames_spin.setRange(1, 1000)
+        self.max_frames_spin.setToolTip("Most frames taken from any video")
+        sample_form.addRow("Max. frames per video:", self.max_frames_spin)
+        self.interval_spin.valueChanged.connect(
+            lambda v: self.max_frames_spin.setEnabled(v > 0))
         self.ratio_spin = QDoubleSpinBox()
         self.ratio_spin.setRange(0.0, 1.0)
         self.ratio_spin.setSingleStep(0.05)
@@ -149,7 +179,11 @@ class AutoTagSettingsDialog(QDialog):
 
     def _load(self, s: AutoTagSettings):
         self.model_combo.setCurrentText(s.model)
+        self.device_combo.setCurrentIndex(max(0, self.device_combo.findData(s.device)))
+        self.interval_spin.setValue(s.interval_minutes)
         self.frames_spin.setValue(s.frame_count)
+        self.max_frames_spin.setValue(s.max_frames)
+        self.max_frames_spin.setEnabled(s.interval_minutes > 0)
         self.ratio_spin.setValue(s.min_frame_ratio)
         self.general_spin.setValue(s.general_threshold)
         self.character_spin.setValue(s.character_threshold)
@@ -168,7 +202,10 @@ class AutoTagSettingsDialog(QDialog):
     def settings(self) -> AutoTagSettings:
         return AutoTagSettings(
             model=self.model_combo.currentText(),
+            device=self.device_combo.currentData(),
             frame_count=self.frames_spin.value(),
+            interval_minutes=self.interval_spin.value(),
+            max_frames=max(self.max_frames_spin.value(), self.frames_spin.value()),
             general_threshold=self.general_spin.value(),
             character_threshold=self.character_spin.value(),
             min_frame_ratio=self.ratio_spin.value(),

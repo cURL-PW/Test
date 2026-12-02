@@ -47,11 +47,43 @@ KAOMOJI = {
 }
 
 
+# Execution device choices -> ONNX Runtime providers to try, in order
+DEVICE_AUTO = "auto"
+DEVICE_DIRECTML = "directml"
+DEVICE_CUDA = "cuda"
+DEVICE_CPU = "cpu"
+DEVICES = {
+    DEVICE_AUTO: "Auto (GPU if available)",
+    DEVICE_DIRECTML: "DirectML (Windows GPU)",
+    DEVICE_CUDA: "CUDA (NVIDIA GPU)",
+    DEVICE_CPU: "CPU",
+}
+_DEVICE_PROVIDERS = {
+    DEVICE_AUTO: ["CUDAExecutionProvider", "DmlExecutionProvider",
+                  "CoreMLExecutionProvider"],
+    DEVICE_DIRECTML: ["DmlExecutionProvider"],
+    DEVICE_CUDA: ["CUDAExecutionProvider"],
+    DEVICE_CPU: [],
+}
+PROVIDER_LABELS = {
+    "DmlExecutionProvider": "DirectML",
+    "CUDAExecutionProvider": "CUDA",
+    "CoreMLExecutionProvider": "CoreML",
+    "CPUExecutionProvider": "CPU",
+}
+
+
 @dataclass
 class AutoTagSettings:
     """User-adjustable settings for image-based auto-tagging."""
     model: str = DEFAULT_MODEL
+    device: str = DEVICE_AUTO
+    # Frames are taken every `interval_minutes`, but never fewer than
+    # `frame_count` or more than `max_frames`. interval_minutes = 0 means
+    # always take exactly `frame_count` frames.
     frame_count: int = 10
+    interval_minutes: float = 5.0
+    max_frames: int = 60
     general_threshold: float = 0.35
     character_threshold: float = 0.85
     min_frame_ratio: float = 0.2
@@ -128,11 +160,24 @@ def download_model(model: str,
     return model_dir
 
 
-def extract_frames(video_path: str, count: int,
-                   edge_margin: float = 0.05) -> list[np.ndarray]:
-    """
-    Grab `count` frames (BGR) spread evenly across the video.
+def frames_for_duration(duration_seconds: float, settings: AutoTagSettings) -> int:
+    """How many frames to sample from a video of the given length."""
+    minimum = max(1, settings.frame_count)
+    if settings.interval_minutes <= 0 or duration_seconds <= 0:
+        return minimum
+    by_interval = math.ceil(duration_seconds / (settings.interval_minutes * 60))
+    maximum = max(minimum, settings.max_frames)
+    return min(max(by_interval, minimum), maximum)
 
+
+def extract_frames(video_path: str, count: int,
+                   edge_margin: float = 0.05,
+                   settings: Optional[AutoTagSettings] = None) -> list[np.ndarray]:
+    """
+    Grab frames (BGR) spread evenly across the video.
+
+    If `settings` is given, the number of frames is worked out from the
+    video's length with frames_for_duration(); otherwise `count` is used.
     The first and last `edge_margin` of the video are skipped, since they
     are often black frames, logos or credits.
     """
@@ -143,6 +188,10 @@ def extract_frames(video_path: str, count: int,
 
     try:
         frame_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if settings is not None:
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            duration = frame_total / fps if fps > 0 else 0.0
+            count = frames_for_duration(duration, settings)
         if frame_total <= 0 or count <= 0:
             return frames
 
@@ -165,6 +214,34 @@ def extract_frames(video_path: str, count: int,
     return frames
 
 
+def _import_onnxruntime():
+    try:
+        import onnxruntime as ort
+    except ImportError as e:
+        raise RuntimeError(
+            "onnxruntime is not installed.\n" + _install_hint(DEVICE_AUTO)
+        ) from e
+    return ort
+
+
+def _install_hint(device: str) -> str:
+    if device == DEVICE_CUDA:
+        return ("Install the CUDA build: pip uninstall -y onnxruntime "
+                "onnxruntime-directml && pip install onnxruntime-gpu")
+    return ("On Windows install the DirectML build: pip uninstall -y onnxruntime "
+            "onnxruntime-gpu && pip install onnxruntime-directml")
+
+
+def available_devices() -> list[str]:
+    """Execution providers the installed onnxruntime offers, as labels."""
+    try:
+        ort = _import_onnxruntime()
+    except RuntimeError:
+        return []
+    return [PROVIDER_LABELS.get(p, p) for p in ort.get_available_providers()
+            if p != "AzureExecutionProvider"]
+
+
 def format_tag_name(name: str) -> str:
     """Convert a Danbooru-style tag to a readable tag name."""
     if name in KAOMOJI:
@@ -175,21 +252,31 @@ def format_tag_name(name: str) -> str:
 class WD14Tagger:
     """Runs a WD14-style ONNX tagger on BGR images."""
 
-    def __init__(self, model_dir: Path):
-        try:
-            import onnxruntime as ort
-        except ImportError as e:
-            raise RuntimeError(
-                "onnxruntime is not installed. Run: pip install onnxruntime"
-            ) from e
-
+    def __init__(self, model_dir: Path, device: str = DEVICE_AUTO):
+        ort = _import_onnxruntime()
         available = ort.get_available_providers()
-        preferred = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider",
-                                 "CoreMLExecutionProvider") if p in available]
-        providers = preferred + ["CPUExecutionProvider"]
+        wanted = _DEVICE_PROVIDERS.get(device, _DEVICE_PROVIDERS[DEVICE_AUTO])
+        gpu_providers = [p for p in wanted if p in available]
 
-        self.session = ort.InferenceSession(str(model_dir / MODEL_FILE),
-                                            providers=providers)
+        if device in (DEVICE_DIRECTML, DEVICE_CUDA) and not gpu_providers:
+            raise RuntimeError(
+                f"{DEVICES[device]} is not available in this onnxruntime "
+                f"(available: {', '.join(available)}).\n"
+                + _install_hint(device)
+            )
+
+        model_path = str(model_dir / MODEL_FILE)
+        self.fallback_reason = ""
+        try:
+            self.session = self._create_session(ort, model_path,
+                                                gpu_providers + ["CPUExecutionProvider"])
+        except Exception as e:
+            if not gpu_providers:
+                raise
+            # GPU session failed (driver, memory...): retry on the CPU
+            self.fallback_reason = str(e).splitlines()[0][:200]
+            self.session = self._create_session(ort, model_path,
+                                                ["CPUExecutionProvider"])
         model_input = self.session.get_inputs()[0]
         self.input_name = model_input.name
         # Input is NHWC: [batch, height, width, 3]
@@ -203,6 +290,23 @@ class WD14Tagger:
                 self.tag_names.append(row["name"])
                 self.tag_categories.append(int(row["category"]))
         self.tag_categories_arr = np.array(self.tag_categories)
+
+    @staticmethod
+    def _create_session(ort, model_path: str, providers: list[str]):
+        options = ort.SessionOptions()
+        if "DmlExecutionProvider" in providers:
+            # DirectML does not support memory pattern optimisation or
+            # parallel execution; ONNX Runtime requires these to be off.
+            options.enable_mem_pattern = False
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        return ort.InferenceSession(model_path, sess_options=options,
+                                    providers=providers)
+
+    @property
+    def active_provider(self) -> str:
+        """Human-readable name of the device actually running the model."""
+        provider = self.session.get_providers()[0]
+        return PROVIDER_LABELS.get(provider, provider)
 
     def preprocess(self, frame: np.ndarray) -> np.ndarray:
         """Pad to a white square, resize, and return float32 BGR (no scaling)."""
@@ -274,7 +378,8 @@ class WD14Tagger:
 
     def tag_video(self, video_path: str,
                   settings: AutoTagSettings) -> list[TagResult]:
-        frames = extract_frames(video_path, settings.frame_count)
+        frames = extract_frames(video_path, settings.frame_count,
+                                settings=settings)
         if not frames:
             return []
         return self.select_tags(self.predict(frames), settings)
